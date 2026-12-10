@@ -11,14 +11,16 @@ letter = a-z | A-Z
 digit = 0 - 9
 id: letter (letter|digit)*
 digits = digit+
-{boolean int float}
+{boolean int float class public private protected}
 num: digit+ | digit+ . digits ( \L | E digits)
 relop: \=\= | !\= | > | >\= | < | <\=
 assign: =
 { if else while }
 [; , \( \) { }]
 addop: \+ | \-
-mulop: \* | /
+mulop: \* | / | %
+orop: \|
+andop: &&
 )RULES";
     const std::string source =
         "int sum , count , pass , mnt; while (pass !=10)\n"
