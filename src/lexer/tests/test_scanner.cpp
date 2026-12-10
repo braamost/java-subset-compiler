@@ -52,5 +52,13 @@ int main() {
     const auto after_errors = invalid_scanner.nextToken();
     check("multiple bad bytes recover", after_errors && after_errors->lexeme == "ab" &&
           invalid_scanner.errorOffsets() == std::vector<std::size_t>{0, 1});
+
+    std::istringstream spaced_input("a b");
+    Scanner spaced_scanner(dfa, rules, spaced_input);
+    const auto first_word = spaced_scanner.nextToken();
+    const auto second_word = spaced_scanner.nextToken();
+    check("whitespace separates tokens", first_word && second_word &&
+          first_word->lexeme == "a" && second_word->lexeme == "b" &&
+          !spaced_scanner.nextToken());
     return 0;
 }

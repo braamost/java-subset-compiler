@@ -63,6 +63,7 @@ std::optional<ScannedToken> Scanner::nextToken() {
         int byte = first;
         while (byte != eof) {
             examined.push_back(static_cast<char>(byte));
+            if (isWhitespace(byte)) break; // Whitespace separates tokens; it is not part of one.
             const auto& transitions = dfa_.states[state].transitions;
             const auto edge = transitions.find(static_cast<char>(byte));
             if (edge == transitions.end()) break;
