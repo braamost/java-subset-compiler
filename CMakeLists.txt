@@ -60,6 +60,7 @@ target_include_directories(test_nfa PRIVATE src/lexer src)
 add_executable(parser
     src/parser/main.cpp
     src/parser/grammar_reader.cpp
+    src/parser/grammar_transformer.cpp
     src/parser/first_follow.cpp
     src/parser/parse_table.cpp
     src/parser/parser.cpp
