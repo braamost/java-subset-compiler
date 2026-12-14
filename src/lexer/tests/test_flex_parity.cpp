@@ -83,7 +83,7 @@ int main() {
         int flex_errors = 0;
         std::vector<std::string> flex_tokens = run_flex_on_string(program, flex_errors);
 
-        if (!scanner.errorOffsets().empty() || flex_errors != 0) {
+        if (!scanner.lexicalErrors().empty() || flex_errors != 0) {
             throw std::runtime_error("Unexpected lexical errors on valid sample program");
         }
         if (cpp_tokens != flex_tokens) {
@@ -109,9 +109,9 @@ int main() {
         if (dirty_cpp_tokens != dirty_flex_tokens) {
             throw std::runtime_error("Token mismatch during error recovery test");
         }
-        if (static_cast<int>(dirty_scanner.errorOffsets().size()) != dirty_flex_errors) {
+        if (static_cast<int>(dirty_scanner.lexicalErrors().size()) != dirty_flex_errors) {
             throw std::runtime_error("Error count mismatch: C++=" +
-                                     std::to_string(dirty_scanner.errorOffsets().size()) +
+                                     std::to_string(dirty_scanner.lexicalErrors().size()) +
                                      ", Flex=" + std::to_string(dirty_flex_errors));
         }
         std::cout << "PASS [2/2]: Error recovery parity verified ("

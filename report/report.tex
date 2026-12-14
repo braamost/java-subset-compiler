@@ -181,8 +181,8 @@ The \texttt{Scanner} walks the DFA over an \texttt{std::istream}. It keeps:
     \item a \texttt{std::vector<std::string> symbols\_} acting as a simple symbol
           table -- every distinct identifier lexeme is interned once and its
           index is attached to the token;
-    \item a \texttt{std::vector<std::size\_t> error\_offsets\_} recording the byte
-          offset of every lexical error for diagnostics.
+    \item a \texttt{std::vector<unsigned char> lexical\_errors\_} recording
+          each rejected byte.
 \end{itemize}
 Finally, \texttt{LexerDefinition} bundles the rule vector and the minimized DFA
 so they are built once and reused for any number of source files.
@@ -312,8 +312,8 @@ algorithm:
           \emph{unread} every character after the last accepted length back into
           the \texttt{pending\_} deque so it will be rescanned as the start of
           the next token;
-    \item emit the token: its class name, its lexeme, its byte offset, and -- for
-          \texttt{id} tokens -- its index in the interned symbol table.
+    \item emit the token: its class name, its lexeme, its byte offset and source
+          line, and -- for \texttt{id} tokens -- its symbol-table index.
 \end{enumerate}
 This guarantees, for example, that \texttt{!=10} is split into \texttt{relop}
 (\texttt{!=}) followed by \texttt{num} (\texttt{10}), and that
@@ -322,11 +322,12 @@ This guarantees, for example, that \texttt{!=10} is split into \texttt{relop}
 
 \subsection{Error handling (panic mode)}
 If the walk fails before any accepting state was reached, the scanner records
-the current byte offset in \texttt{error\_offsets\_}, \textbf{discards exactly one
-byte} (guaranteeing progress and termination), pushes the rest of the examined
-characters back, and resumes scanning. The driver prints every error offset to
-\texttt{stderr} after the token stream, so a single bad character never aborts
-the whole scan. The constructor additionally validates the DFA defensively: it
+the offending byte in \texttt{lexical\_errors\_},
+\textbf{discards exactly one byte} (guaranteeing progress and termination),
+pushes the rest of the examined characters back, and resumes scanning. The
+driver reports the invalid character to \texttt{stderr}, so a single bad
+character never aborts the whole scan. The
+constructor additionally validates the DFA defensively: it
 rejects an automaton whose start state accepts (empty token), out-of-range
 transition targets, and invalid rule ids.
 
@@ -499,8 +500,8 @@ prefix path with no keyword. The output is byte-identical to the expected file
 (\texttt{diff -u src/lexer/test\_files/phase1\_expected.tokens build/phase1.tokens}
 reports no differences). The printed stream contains only the token
 \emph{class} names, as the assignment requires; internally every
-\texttt{ScannedToken} also carries the lexeme, its byte offset, and (for
-identifiers) its symbol-table index, which the parser phase can consume.
+\texttt{ScannedToken} also carries the lexeme and its byte offset,
+and (for identifiers) its symbol-table index, which the parser phase can consume.
 
 \section{Assumptions Made and Their Justification}
 \begin{enumerate}
@@ -539,7 +540,8 @@ identifiers) its symbol-table index, which the parser phase can consume.
           example program and the handout's rule-file notation, where
           \texttt{digit+ . digits} denotes concatenation of three units.
     \item \textbf{Lexical errors are recovered in panic mode by discarding one
-          byte and continuing; offsets are reported on \texttt{stderr}.}
+          byte and continuing; the invalid character is
+          reported on \texttt{stderr}.}
           \emph{Justification:} a scanner should find \emph{all} lexical errors in
           one pass rather than stopping at the first; discarding exactly one
           character guarantees progress, and the remaining input is rescanned so
@@ -572,8 +574,8 @@ The implementation is covered by unit and end-to-end tests under
           alternatives, empty-matching rules, invalid ranges).
     \item \texttt{test\_dfa}: $\varepsilon$-closure, subset construction,
           priority resolution, minimization correctness, and table output.
-    \item \texttt{test\_scanner}: longest match, push-back, symbol table, error
-          offsets, and DFA validation.
+    \item \texttt{test\_scanner}: longest match, push-back, symbol table, lexical
+          error records, and DFA validation.
     \item \texttt{test\_e2e}: the full pipeline on the Phase~1 rules and test
           program, compared against the expected token stream.
     \item \texttt{test\_flex\_parity}: the Flex-generated scanner (bonus) produces
@@ -662,8 +664,9 @@ The project delivers a complete, tested scanner generator and scanner for the
 Java subset: rules are parsed and validated with precise error messages,
 compiled through Thompson's construction and subset construction into a DFA,
 minimized to 44 states with partition refinement, and driven by a
-maximal-munch scanner with panic-mode recovery, a symbol table, and byte-exact
-error offsets. The generated transition table and the token stream for the
+maximal-munch scanner with panic-mode recovery, a symbol table, and descriptive
+lexical diagnostics. The
+generated transition table and the token stream for the
 example program both match the assignment's expected results, and the bonus
 Flex implementation reproduces the same behavior automatically, confirming the
 correctness of the hand-written pipeline.

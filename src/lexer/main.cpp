@@ -32,8 +32,9 @@ int run(int argc, char** argv) {
         if (!source) throw std::runtime_error("Cannot open source file: " + std::string(argv[index]));
         auto scanner = language.scanner(source);
         while (auto token = scanner.nextToken()) std::cout << token->type << '\n';
-        for (std::size_t offset : scanner.errorOffsets())
-            std::cerr << "Lexical error in " << argv[index] << " at byte " << offset << '\n';
+        for (unsigned char error : scanner.lexicalErrors())
+            std::cerr << "Lexical error in " << argv[index] << ": "
+                      << describeLexicalError(error) << '\n';
         if (!std::cout) throw std::runtime_error("Failed writing token output");
     }
     return 0;

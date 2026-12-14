@@ -1,5 +1,8 @@
 #include "scanner.hpp"
 #include <algorithm>
+#include <cctype>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -8,6 +11,27 @@ bool isWhitespace(int byte) {
     return byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n' ||
            byte == '\f' || byte == '\v';
 }
+}
+
+std::string describeLexicalError(unsigned char character) {
+    std::ostringstream message;
+    message << "Unrecognized ";
+    switch (character) {
+        case '\n': message << "newline"; break;
+        case '\r': message << "carriage return"; break;
+        case '\t': message << "tab"; break;
+        case '\\': message << "character '\\\\'"; break;
+        case '\'': message << "character '\\''"; break;
+        default:
+            if (std::isprint(character)) {
+                message << "character '" << static_cast<char>(character) << "'";
+            } else {
+                message << "byte 0x" << std::hex << std::uppercase << std::setw(2)
+                        << std::setfill('0') << static_cast<unsigned int>(character);
+            }
+            break;
+    }
+    return message.str();
 }
 
 Scanner::Scanner(const Dfa& dfa, const std::vector<Rule>& rules, std::istream& input) : dfa_(dfa), rules_(rules), input_(input) {
@@ -77,7 +101,9 @@ std::optional<ScannedToken> Scanner::nextToken() {
         }
 
         if (accepted_rule < 0) {
-            error_offsets_.push_back(offset_++); // Discard one byte to guarantee progress.
+            const auto character = static_cast<unsigned char>(examined.front());
+            lexical_errors_.push_back(character);
+            ++offset_; // Discard one byte to guarantee progress.
             unread(examined, 1);
             continue;
         }

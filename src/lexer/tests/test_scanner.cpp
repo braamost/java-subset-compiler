@@ -36,7 +36,7 @@ int main() {
     check("longest operator", tokens[1].type == "relop" && tokens[1].lexeme == "===");
     check("single operator", tokens[2].type == "assign" && tokens[2].lexeme == "=");
     check("identifier IDs reused", tokens[0].symbol == tokens[3].symbol);
-    check("invalid input recovers", scanner.errorOffsets().size() == 1 && tokens.back().lexeme == "b");
+    check("invalid input recovers", scanner.lexicalErrors().size() == 1 && tokens.back().lexeme == "b");
     check("symbol table", scanner.symbols().size() == 2 && scanner.symbols()[0] == "ab");
     check("token offsets", tokens[0].offset == 0 && tokens[1].offset == 3);
     check("EOF stays EOF", !scanner.nextToken() && !scanner.nextToken());
@@ -51,7 +51,9 @@ int main() {
     Scanner invalid_scanner(dfa, rules, invalid_input);
     const auto after_errors = invalid_scanner.nextToken();
     check("multiple bad bytes recover", after_errors && after_errors->lexeme == "ab" &&
-          invalid_scanner.errorOffsets() == std::vector<std::size_t>{0, 1});
+          invalid_scanner.lexicalErrors().size() == 2 &&
+          invalid_scanner.lexicalErrors()[0] == '?' &&
+          invalid_scanner.lexicalErrors()[1] == '?');
 
     std::istringstream spaced_input("a b");
     Scanner spaced_scanner(dfa, rules, spaced_input);

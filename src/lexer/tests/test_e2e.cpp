@@ -42,7 +42,7 @@ andop: &&
         std::vector<ScannedToken> tokens;
         while (auto token = scanner.nextToken()) tokens.push_back(*token);
 
-        if (!scanner.errorOffsets().empty())
+        if (!scanner.lexicalErrors().empty())
             throw std::runtime_error("sample program produced lexical errors");
         if (tokens.size() != expected.size())
             throw std::runtime_error("wrong token count: got " + std::to_string(tokens.size()) +
