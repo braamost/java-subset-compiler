@@ -84,6 +84,11 @@ add_executable(test_parser
     src/lexer/scanner.cpp
 )
 target_include_directories(test_parser PRIVATE src src/lexer)
+enable_testing()
+add_test(NAME parser_end_to_end COMMAND test_parser)
+set_tests_properties(parser_end_to_end PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+)
 enable_language(C)
 find_package(FLEX QUIET)
 

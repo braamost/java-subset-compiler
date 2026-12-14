@@ -23,8 +23,8 @@ diff -u src/lexer/test_files/phase1_expected.tokens build/phase1.tokens
 ```
 
 No diff means the token classes match. The transition table is written to
-`build/phase1.table`. Lexical errors are reported to standard error with their
-zero-based byte offsets.
+`build/phase1.table`. Lexical errors are reported to standard error with the
+unrecognized character.
 
 The lexer builds the rules and minimized DFA once per process. Pass more than one
 source file after the table path to reuse that definition for those files. Parser

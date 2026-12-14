@@ -15,9 +15,6 @@ struct ParseResult {
 
 class Parser {
 public:
-    // Scanner::nextToken().type is compared directly with grammar terminal names;
-    // std::nullopt from the scanner is represented internally by kEndOfInput.
-    // FOLLOW sets provide synchronization tokens for panic-mode recovery.
     Parser(const Grammar& grammar, const FirstFollowSets& sets,
            const ParseTable& table, Scanner& scanner);
     ParseResult parse();
