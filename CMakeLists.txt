@@ -70,6 +70,18 @@ add_executable(parser
     src/lexer/scanner.cpp
 )
 target_include_directories(parser PRIVATE src src/lexer)
+add_executable(test_parse_table
+    src/parser/tests/test_parse_table.cpp
+    src/parser/parse_table.cpp
+)
+target_include_directories(test_parse_table PRIVATE src)
+
+add_executable(test_grammar_transformer
+    src/parser/tests/test_grammar_transformer.cpp
+    src/parser/grammar_transformer.cpp
+    src/parser/parse_table.cpp
+)
+target_include_directories(test_grammar_transformer PRIVATE src)
 
 add_executable(test_parser
     src/parser/tests/test_parser.cpp
