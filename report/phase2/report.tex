@@ -1,0 +1,568 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{geometry}
+\usepackage{listings}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{pdflscape}
+\geometry{margin=1in}
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    breakatwhitespace=true,
+    columns=flexible
+}
+
+\title{Java Subset LL(1) Parser Generator\\\large Phase 2 Design and Implementation Report}
+\author{\textbf{Participants:}\\
+Braa Mostafa (22010636)\\
+Mohamed Sabry (22011129)\\
+Muhnad Sayed (22011902)\\
+Youssef Khamis (22011381)}
+\date{}
+
+\begin{document}
+\maketitle
+\newpage
+
+\section{Project Overview}
+This report documents Phase~2 of the Java-subset compiler project: an LL(1)
+predictive parser generator written in C++17 and integrated with the Phase~1
+table-driven lexical analyzer. Given a context-free grammar (CFG) specification
+and a Phase~1 lexical rule file, the system automatically computes
+\textsc{First} and \textsc{Follow} sets, builds a predictive parsing table
+with LL(1) conflict detection, and parses Java-subset source programs by
+pulling tokens from the Phase~1 \texttt{Scanner}.
+
+The parser generator follows the standard LL(1) pipeline:
+\begin{enumerate}
+    \item \textbf{Grammar reading} -- parse \texttt{LHS ::= RHS} productions
+          (including multi-line rules, quoted terminals with escapes, and
+          \texttt{\textbackslash L} for $\varepsilon$) into a structured
+          \texttt{Grammar}.
+    \item \textbf{\textsc{First} and \textsc{Follow} computation} -- compute
+          fixed-point \textsc{First} and \textsc{Follow} sets for every
+          nonterminal, using \texttt{\textbackslash L} for $\varepsilon$ and
+          \texttt{\$} for end-of-input.
+    \item \textbf{Predictive parsing table construction} -- populate
+          $M[A, a]$ from \textsc{First} and \textsc{Follow}, recording multiple
+          production IDs in a cell whenever an LL(1) conflict occurs.
+    \item \textbf{Predictive top-down parsing} -- drive an explicit parsing
+          stack over tokens from \\ \texttt{Scanner::nextToken()}, record the
+          leftmost derivation sentential forms, and recover from syntax errors
+          using panic-mode recovery.
+\end{enumerate}
+
+For the refactored LL(1) Java-subset grammar
+(\texttt{src/parser/test\_files/java\_subset.grammar}), the pipeline processes
+$28$ nonterminals, $21$ terminals, and $48$ productions ($0$--$47$), producing a
+conflict-free LL(1) predictive parsing table.
+
+\section{Project Structure}
+The parser generator lives under \texttt{src/parser/} and integrates directly
+with \texttt{src/lexer/}:
+\begin{itemize}
+    \item \texttt{grammar.hpp}: shared grammar representation
+          (\texttt{GrammarSymbol}, \texttt{Production}, \texttt{Grammar}, and
+          the sentinel constants \texttt{kEpsilon} and \texttt{kEndOfInput}).
+    \item \texttt{grammar\_reader.hpp} / \texttt{grammar\_reader.cpp}: the
+          \texttt{GrammarReader} class that reads CFG files and constructs a
+          \texttt{Grammar}.
+    \item \texttt{first\_follow.hpp} / \texttt{first\_follow.cpp}: the
+          \texttt{FirstFollowSets} structure and \\ \texttt{FirstFollowCalculator}.
+    \item \texttt{parse\_table.hpp} / \texttt{parse\_table.cpp}: the
+          \texttt{ParseTable} alias and \texttt{ParseTableBuilder}.
+    \item \texttt{parser.hpp} / \texttt{parser.cpp}: the \texttt{ParseResult}
+          structure and the stack-based \texttt{Parser} with leftmost derivation
+          tracking and panic-mode error recovery.
+    \item \texttt{main.cpp}: the command-line driver
+          (\texttt{parser RULES\_FILE GRAMMAR\_FILE SOURCE\_FILE}).
+    \item \texttt{test\_files/java\_subset.grammar}: the LL(1)-refactored Java
+          subset grammar.
+    \item \texttt{tests/}: unit and integration tests
+          (\texttt{test\_parse\_table}, \texttt{test\_parser}).
+\end{itemize}
+
+\section{Description of the Used Data Structures}
+
+\subsection{Grammar Symbols and Productions}
+\begin{lstlisting}[basicstyle=\ttfamily\small,language=C++]
+inline constexpr char kEpsilon[] = "\\L";
+inline constexpr char kEndOfInput[] = "$";
+
+enum class SymbolKind { terminal, nonterminal };
+
+struct GrammarSymbol {
+    SymbolKind kind;
+    std::string name;
+};
+
+struct Production {
+    std::size_t id;
+    std::string left;
+    std::vector<GrammarSymbol> right;
+};
+\end{lstlisting}
+Each \texttt{Production} represents a single alternative $A \rightarrow \alpha$
+with a stable, zero-based \texttt{id} equal to its index in
+\texttt{Grammar::productions}. An $\varepsilon$-production (\texttt{\textbackslash L}
+in the grammar file) is stored with an empty \texttt{right} vector rather than
+embedding \texttt{kEpsilon} as a symbol. Terminal names match
+\texttt{ScannedToken::type} emitted by the Phase~1 lexer.
+
+\subsection{Grammar}
+\begin{lstlisting}[basicstyle=\ttfamily\small,language=C++]
+struct Grammar {
+    std::string start_symbol;
+    std::vector<std::string> nonterminals;
+    std::vector<std::string> terminals;
+    std::vector<Production> productions;
+};
+\end{lstlisting}
+The first rule's left-hand side becomes \texttt{start\_symbol}. Both
+\texttt{nonterminals} and \texttt{terminals} are deduplicated while preserving
+first-seen order.
+
+\subsection{FIRST and FOLLOW Sets}
+\begin{lstlisting}[basicstyle=\ttfamily\small,language=C++]
+struct FirstFollowSets {
+    std::map<std::string, std::set<std::string>> first;
+    std::map<std::string, std::set<std::string>> follow;
+};
+\end{lstlisting}
+Both maps are keyed by nonterminal name. \texttt{first[A]} stores terminal token
+types and \texttt{kEpsilon} (\texttt{"\textbackslash L"}) when $A \Rightarrow^*
+\varepsilon$. \texttt{follow[A]} stores terminal token types and
+\texttt{kEndOfInput} (\texttt{"\$"}) when $\$$ can follow $A$.
+
+\subsection{Predictive Parsing Table}
+\begin{lstlisting}[basicstyle=\ttfamily\small,language=C++]
+using ParseTable =
+    std::map<std::pair<std::string, std::string>, std::vector<std::size_t>>;
+\end{lstlisting}
+The table maps each $(A, a)$ pair (nonterminal name, lookahead token type or
+\texttt{"\$"}) to a list of production IDs. Storing a vector per cell allows
+both normal entries (size $1$) and LL(1) conflicts (size $> 1$) to be
+represented uniformly, while omitted keys represent error entries.
+
+\subsection{Parser State and Result}
+\begin{lstlisting}[basicstyle=\ttfamily\small,language=C++]
+struct ParseResult {
+    bool accepted = false;
+    std::vector<std::string> derivation;
+    std::vector<std::string> errors;
+};
+\end{lstlisting}
+Inside \texttt{Parser::parse()}, two parallel symbol vectors are maintained:
+\begin{itemize}
+    \item \texttt{stack}: the predictive parsing stack, initialized with
+          \texttt{\$} at the bottom and \texttt{start\_symbol} on top.
+    \item \texttt{current\_derivation}: the current leftmost sentential form,
+          updated each time a nonterminal is expanded and rendered as a
+          space-separated string into \texttt{result.derivation}.
+\end{itemize}
+
+\section{Explanation of All Algorithms and Techniques Used}
+
+\subsection{Grammar File Parsing (\texttt{GrammarReader})}
+\texttt{GrammarReader::read} reads the input stream line by line:
+\begin{enumerate}
+    \item Blank or whitespace-only lines are skipped.
+    \item A line containing \texttt{::=} outside single quotes starts a new
+          rule; its trimmed left-hand side is validated as a single non-empty
+          nonterminal name. The first rule sets \texttt{grammar.start\_symbol}.
+    \item Lines without an unquoted \texttt{::=} are treated as continuations of
+          the previous rule's RHS, allowing multi-line productions.
+    \item Once a complete rule is assembled, its RHS is split on unquoted,
+          unescaped \texttt{|} characters (\texttt{split\_alternatives}).
+    \item Each alternative is scanned into \texttt{GrammarSymbol} tokens:
+          single-quoted strings (with backslash escape processing such as
+          \texttt{\textbackslash '} and \texttt{\textbackslash\textbackslash})
+          become terminals; \texttt{\textbackslash L} is skipped so a lone
+          \texttt{\textbackslash L} yields an empty RHS; bare identifiers become
+          nonterminals.
+    \item Malformed inputs (empty LHS, missing \texttt{::=}, empty
+          alternatives, unterminated or empty terminal literals, trailing
+          backslashes, or empty grammars) throw \texttt{std::runtime\_error}.
+\end{enumerate}
+
+\subsection{Transforming the Java CFG into an LL(1) Grammar}
+The raw CFG in the assignment specification contains left recursion, common
+prefixes, and token names (\texttt{IDENTIFIER}, \texttt{NUMBER}, individual
+operator characters) that differ from the Phase~1 lexer's token classes. To make
+it LL(1) and compatible with the Phase~1 scanner, \texttt{java\_subset.grammar}
+applies the following transformations:
+\begin{itemize}
+    \item \textbf{Aligning terminals with Phase~1 token types:}
+          identifiers use \texttt{'id'}, numbers use \texttt{'num'}, relational
+          operators use \texttt{'relop'}, \texttt{=} uses \texttt{'assign'},
+          \texttt{+}/\texttt{-} use \texttt{'addop'}, \texttt{*}/\texttt{/}/\texttt{\%}
+          use \texttt{'mulop'}, \texttt{||} uses \texttt{'orop'}, and
+          \texttt{\&\&} uses \texttt{'andop'}.
+    \item \textbf{Eliminating left recursion:}
+          \texttt{CLASS\_BODY}, \texttt{STATEMENT\_LIST}, and expression rules
+          are rewritten into right-recursive tail forms
+          (\texttt{CLASS\_BODY ::= CLASS\_MEMBER CLASS\_BODY | \textbackslash L},
+          \texttt{LOGICAL\_OR\_TAIL}, \texttt{ADDITIVE\_TAIL}, etc.).
+    \item \textbf{Left factoring:}
+          \texttt{CLASS\_MEMBER} factors out the common optional
+          \texttt{MODIFIER} prefix, and \texttt{CLASS\_MEMBER\_BODY} factors out
+          \texttt{PRIMITIVE\_TYPE 'id'} into \texttt{MEMBER\_TAIL}
+          (\texttt{';'} for declarations vs.\ \texttt{'(' ')' '\{' METHOD\_BODY '\}'}
+          for method definitions).
+    \item \textbf{Stratifying operator precedence:}
+          \texttt{EXPRESSION} is stratified across \texttt{LOGICAL\_OR},
+          \texttt{LOGICAL\_AND}, \texttt{RELATIONAL}, \texttt{ADDITIVE},
+          \texttt{MULTIPLICATIVE}, \texttt{FACTOR}, and \texttt{SIGN} so
+          precedence and associativity are unambiguous without left recursion.
+\end{itemize}
+
+\subsection{FIRST and FOLLOW Computation (\texttt{FirstFollowCalculator})}
+\texttt{FirstFollowCalculator::compute} validates that the start symbol has at
+least one production and that every nonterminal appearing on any RHS is defined,
+then runs two fixed-point loops:
+\begin{enumerate}
+    \item \textbf{\textsc{First} fixed point:} for each production
+          $A \rightarrow X_1 X_2 \dots X_k$, \texttt{first\_of\_sequence} scans
+          $X_i$ from left to right. A terminal contributes itself and stops the
+          scan; a nonterminal contributes $\textsc{First}(X_i) \setminus
+          \{\varepsilon\}$ and stops the scan unless $\varepsilon \in
+          \textsc{First}(X_i)$. If all $X_i$ are nullable (or the RHS is empty),
+          $\varepsilon$ is added to $\textsc{First}(A)$. The loop repeats until
+          no set grows.
+    \item \textbf{\textsc{Follow} fixed point:} inserts \texttt{\$} into
+          $\textsc{Follow}(\text{start})$. Then for every production
+          $A \rightarrow \alpha B \beta$, it computes $\textsc{First}(\beta)$
+          via \texttt{first\_of\_sequence(right, first, i + 1)}. All
+          non-$\varepsilon$ symbols of $\textsc{First}(\beta)$ are added to
+          $\textsc{Follow}(B)$, and if $\varepsilon \in \textsc{First}(\beta)$
+          (including when $\beta$ is empty), $\textsc{Follow}(A)$ is also added
+          to $\textsc{Follow}(B)$. The loop repeats until convergence.
+\end{enumerate}
+
+\subsection{Predictive Table Construction and Conflict Detection}
+\texttt{ParseTableBuilder::build} iterates over every production $p: A
+\rightarrow \alpha$ with ID $p.\text{id}$:
+\begin{enumerate}
+    \item Compute $\textsc{First}(\alpha)$ and whether $\alpha \Rightarrow^*
+          \varepsilon$.
+    \item For every terminal $a \in \textsc{First}(\alpha) \setminus
+          \{\varepsilon\}$, append $p.\text{id}$ to \texttt{table[\{A, a\}]}
+          (without duplicates).
+    \item If $\alpha \Rightarrow^* \varepsilon$, then for every $b \in
+          \textsc{Follow}(A)$, append $p.\text{id}$ to \texttt{table[\{A, b\}]}.
+\end{enumerate}
+After construction, \texttt{main.cpp} inspects every cell in \texttt{table}; any
+cell with \texttt{cell.second.size() > 1} is reported as an LL(1) conflict
+(identifying the nonterminal and lookahead) and aborts parsing with exit code
+$1$.
+
+\subsection{Predictive Parsing, Leftmost Derivation, and Panic-Mode Recovery}
+\texttt{Parser::parse} drives an explicit stack using \texttt{lookahead =
+scanner\_.nextToken()} (mapping \texttt{std::nullopt} to \texttt{\$}):
+\begin{itemize}
+    \item \textbf{Terminal on top of stack:} if top is \texttt{\$} and
+          lookahead is \texttt{std::nullopt}, parsing finishes; any remaining
+          trailing tokens are reported and consumed. If top matches
+          \texttt{lookahead->type}, both the stack symbol and the token are
+          consumed. Otherwise, a syntax error (\texttt{Expected terminal '...'})
+          is recorded and the expected terminal is popped from the stack to
+          resynchronize.
+    \item \textbf{Nonterminal $A$ on top of stack:} look up
+          \texttt{table[\{A, token\_type\}]}.
+          \begin{itemize}
+              \item If a unique production $A \rightarrow X_1 \dots X_k$ is
+                    found, pop $A$ and push $X_k, \dots, X_1$ in reverse order.
+                    In \texttt{current\_derivation}, replace the leftmost
+                    nonterminal with $X_1 \dots X_k$ and append the rendered
+                    sentential form to \texttt{result.derivation}.
+              \item If the cell is empty (\textbf{panic-mode recovery}), record
+                    an error (\texttt{No production for nonterminal '...'}). If
+                    the lookahead is \texttt{\$} or belongs to
+                    $\textsc{Follow}(A)$ (synchronizing set), pop $A$ from the
+                    stack (and remove the leftmost nonterminal from
+                    \texttt{current\_derivation}); otherwise, discard the
+                    current input token and advance \texttt{scanner\_.nextToken()}.
+              \item If the cell has multiple productions, record an ambiguity
+                    error and return.
+          \end{itemize}
+    \item \textbf{Lexical errors:} after the stack empties, any bytes recorded
+          in \texttt{scanner\_.lexicalErrors()} are formatted via
+          \texttt{describeLexicalError} and appended to \texttt{result.errors}.
+          \texttt{result.accepted} is \texttt{true} only when the stack is
+          empty, input is at EOF, and no errors occurred.
+\end{itemize}
+
+\subsection{CLI Integration (\texttt{main.cpp})}
+The executable \texttt{parser} takes three arguments:
+\texttt{RULES\_FILE GRAMMAR\_FILE SOURCE\_FILE}. It builds
+\texttt{LexerDefinition} from \texttt{RULES\_FILE}, reads the \texttt{Grammar}
+from \texttt{GRAMMAR\_FILE}, computes \texttt{FirstFollowSets} and
+\texttt{ParseTable}, prints the predictive parsing table to \texttt{stdout},
+reports any LL(1) conflicts to \texttt{stderr}, and then runs \texttt{Parser} on
+a \texttt{Scanner} over \texttt{SOURCE\_FILE}, printing the leftmost derivation
+sententials and any syntax/lexical errors.
+
+\section{Resultant FIRST, FOLLOW, and Predictive Parsing Summary}
+
+\subsection{Summary of the LL(1) Java-Subset Grammar}
+\begin{center}
+\begin{tabular}{lr}
+\toprule
+Nonterminals & 28 \\
+Terminals & 21 \\
+Productions & 48 (IDs 0--47) \\
+Start symbol & \texttt{PROGRAM} \\
+LL(1) conflicts & 0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Productions of \texttt{java\_subset.grammar}}
+\begin{center}
+\footnotesize
+\begin{tabular}{r >{\raggedright\arraybackslash}p{0.88\linewidth}}
+\toprule
+ID & Production \\
+\midrule
+0  & \texttt{PROGRAM -> CLASS\_DECL} \\
+1  & \texttt{PROGRAM -> STATEMENT\_LIST} \\
+2  & \texttt{CLASS\_DECL -> MODIFIER 'class' 'id' '\{' CLASS\_BODY '\}'} \\
+3  & \texttt{MODIFIER -> 'public'} \\
+4  & \texttt{MODIFIER -> 'private'} \\
+5  & \texttt{MODIFIER -> 'protected'} \\
+6  & \texttt{MODIFIER -> \textbackslash L} \\
+7  & \texttt{CLASS\_BODY -> CLASS\_MEMBER CLASS\_BODY} \\
+8  & \texttt{CLASS\_BODY -> \textbackslash L} \\
+9  & \texttt{CLASS\_MEMBER -> MODIFIER CLASS\_MEMBER\_BODY} \\
+10 & \texttt{CLASS\_MEMBER\_BODY -> PRIMITIVE\_TYPE 'id' MEMBER\_TAIL} \\
+11 & \texttt{CLASS\_MEMBER\_BODY -> 'id' 'assign' EXPRESSION ';'} \\
+12 & \texttt{MEMBER\_TAIL -> ';'} \\
+13 & \texttt{MEMBER\_TAIL -> '(' ')' '\{' METHOD\_BODY '\}'} \\
+14 & \texttt{METHOD\_BODY -> STATEMENT\_LIST} \\
+15 & \texttt{STATEMENT\_LIST -> STATEMENT STATEMENT\_LIST} \\
+16 & \texttt{STATEMENT\_LIST -> \textbackslash L} \\
+17 & \texttt{STATEMENT -> DECLARATION} \\
+18 & \texttt{STATEMENT -> IF\_STATEMENT} \\
+19 & \texttt{STATEMENT -> WHILE\_STATEMENT} \\
+20 & \texttt{STATEMENT -> ASSIGNMENT} \\
+21 & \texttt{DECLARATION -> PRIMITIVE\_TYPE 'id' ';'} \\
+22 & \texttt{PRIMITIVE\_TYPE -> 'int'} \\
+23 & \texttt{PRIMITIVE\_TYPE -> 'float'} \\
+24 & \texttt{IF\_STATEMENT -> 'if' '(' EXPRESSION ')' '\{' STATEMENT\_LIST '\}' 'else' '\{' STATEMENT\_LIST '\}'} \\
+25 & \texttt{WHILE\_STATEMENT -> 'while' '(' EXPRESSION ')' '\{' STATEMENT\_LIST '\}'} \\
+26 & \texttt{ASSIGNMENT -> 'id' 'assign' EXPRESSION ';'} \\
+27 & \texttt{EXPRESSION -> LOGICAL\_OR} \\
+28 & \texttt{LOGICAL\_OR -> LOGICAL\_AND LOGICAL\_OR\_TAIL} \\
+29 & \texttt{LOGICAL\_OR\_TAIL -> 'orop' LOGICAL\_AND LOGICAL\_OR\_TAIL} \\
+30 & \texttt{LOGICAL\_OR\_TAIL -> \textbackslash L} \\
+31 & \texttt{LOGICAL\_AND -> RELATIONAL LOGICAL\_AND\_TAIL} \\
+32 & \texttt{LOGICAL\_AND\_TAIL -> 'andop' RELATIONAL LOGICAL\_AND\_TAIL} \\
+33 & \texttt{LOGICAL\_AND\_TAIL -> \textbackslash L} \\
+34 & \texttt{RELATIONAL -> ADDITIVE RELATIONAL\_TAIL} \\
+35 & \texttt{RELATIONAL\_TAIL -> 'relop' ADDITIVE} \\
+36 & \texttt{RELATIONAL\_TAIL -> \textbackslash L} \\
+37 & \texttt{ADDITIVE -> MULTIPLICATIVE ADDITIVE\_TAIL} \\
+38 & \texttt{ADDITIVE\_TAIL -> 'addop' MULTIPLICATIVE ADDITIVE\_TAIL} \\
+39 & \texttt{ADDITIVE\_TAIL -> \textbackslash L} \\
+40 & \texttt{MULTIPLICATIVE -> FACTOR MULTIPLICATIVE\_TAIL} \\
+41 & \texttt{MULTIPLICATIVE\_TAIL -> 'mulop' FACTOR MULTIPLICATIVE\_TAIL} \\
+42 & \texttt{MULTIPLICATIVE\_TAIL -> \textbackslash L} \\
+43 & \texttt{FACTOR -> 'id'} \\
+44 & \texttt{FACTOR -> 'num'} \\
+45 & \texttt{FACTOR -> '(' EXPRESSION ')'} \\
+46 & \texttt{FACTOR -> SIGN FACTOR} \\
+47 & \texttt{SIGN -> 'addop'} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{FIRST and FOLLOW Sets for \texttt{java\_subset.grammar}}
+\begin{center}
+\footnotesize
+\begin{tabular}{l >{\raggedright\arraybackslash}p{0.38\linewidth} >{\raggedright\arraybackslash}p{0.32\linewidth}}
+\toprule
+Nonterminal & \textsc{First} & \textsc{Follow} \\
+\midrule
+\texttt{PROGRAM} & \texttt{public, private, protected, class, int, float, if, while, id, \textbackslash L} & \texttt{\$} \\
+\texttt{CLASS\_DECL} & \texttt{public, private, protected, class} & \texttt{\$} \\
+\texttt{MODIFIER} & \texttt{public, private, protected, \textbackslash L} & \texttt{class, int, float, id} \\
+\texttt{CLASS\_BODY} & \texttt{public, private, protected, int, float, id, \textbackslash L} & \texttt{\}} \\
+\texttt{CLASS\_MEMBER} & \texttt{public, private, protected, int, float, id} & \texttt{public, private, protected, int, float, id, \}} \\
+\texttt{CLASS\_MEMBER\_BODY} & \texttt{int, float, id} & \texttt{public, private, protected, int, float, id, \}} \\
+\texttt{MEMBER\_TAIL} & \texttt{;, (} & \texttt{public, private, protected, int, float, id, \}} \\
+\texttt{METHOD\_BODY} & \texttt{int, float, if, while, id, \textbackslash L} & \texttt{\}} \\
+\texttt{STATEMENT\_LIST} & \texttt{int, float, if, while, id, \textbackslash L} & \texttt{\$, \}} \\
+\texttt{STATEMENT} & \texttt{int, float, if, while, id} & \texttt{int, float, if, while, id, \$, \}} \\
+\texttt{DECLARATION} & \texttt{int, float} & \texttt{int, float, if, while, id, \$, \}} \\
+\texttt{PRIMITIVE\_TYPE} & \texttt{int, float} & \texttt{id} \\
+\texttt{IF\_STATEMENT} & \texttt{if} & \texttt{int, float, if, while, id, \$, \}} \\
+\texttt{WHILE\_STATEMENT} & \texttt{while} & \texttt{int, float, if, while, id, \$, \}} \\
+\texttt{ASSIGNMENT} & \texttt{id} & \texttt{int, float, if, while, id, \$, \}} \\
+\texttt{EXPRESSION} & \texttt{id, num, (, addop} & \texttt{;, )} \\
+\texttt{LOGICAL\_OR} & \texttt{id, num, (, addop} & \texttt{;, )} \\
+\texttt{LOGICAL\_OR\_TAIL} & \texttt{orop, \textbackslash L} & \texttt{;, )} \\
+\texttt{LOGICAL\_AND} & \texttt{id, num, (, addop} & \texttt{orop, ;, )} \\
+\texttt{LOGICAL\_AND\_TAIL} & \texttt{andop, \textbackslash L} & \texttt{orop, ;, )} \\
+\texttt{RELATIONAL} & \texttt{id, num, (, addop} & \texttt{andop, orop, ;, )} \\
+\texttt{RELATIONAL\_TAIL} & \texttt{relop, \textbackslash L} & \texttt{andop, orop, ;, )} \\
+\texttt{ADDITIVE} & \texttt{id, num, (, addop} & \texttt{relop, andop, orop, ;, )} \\
+\texttt{ADDITIVE\_TAIL} & \texttt{addop, \textbackslash L} & \texttt{relop, andop, orop, ;, )} \\
+\texttt{MULTIPLICATIVE} & \texttt{id, num, (, addop} & \texttt{addop, relop, andop, orop, ;, )} \\
+\texttt{MULTIPLICATIVE\_TAIL} & \texttt{mulop, \textbackslash L} & \texttt{addop, relop, andop, orop, ;, )} \\
+\texttt{FACTOR} & \texttt{id, num, (, addop} & \texttt{mulop, addop, relop, andop, orop, ;, )} \\
+\texttt{SIGN} & \texttt{addop} & \texttt{id, num, (, addop} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Selected Predictive Parsing Table Entries}
+Because every nonterminal's alternatives have disjoint director sets, each
+populated cell $M[A, a]$ contains exactly one production ID:
+\begin{center}
+\footnotesize
+\begin{tabular}{l >{\raggedright\arraybackslash}p{0.32\linewidth} >{\raggedright\arraybackslash}p{0.38\linewidth}}
+\toprule
+Nonterminal & Lookahead(s) & Production \\
+\midrule
+\texttt{PROGRAM} & \texttt{public}, \texttt{private}, \texttt{protected}, \texttt{class} & \texttt{0: PROGRAM -> CLASS\_DECL} \\
+\texttt{PROGRAM} & \texttt{int}, \texttt{float}, \texttt{if}, \texttt{while}, \texttt{id}, \texttt{\$} & \texttt{1: PROGRAM -> STATEMENT\_LIST} \\
+\texttt{MODIFIER} & \texttt{public} / \texttt{private} / \texttt{protected} & \texttt{3} / \texttt{4} / \texttt{5} \\
+\texttt{MODIFIER} & \texttt{class}, \texttt{int}, \texttt{float}, \texttt{id} & \texttt{6: MODIFIER -> \textbackslash L} \\
+\texttt{STATEMENT} & \texttt{int}, \texttt{float} & \texttt{17: STATEMENT -> DECLARATION} \\
+\texttt{STATEMENT} & \texttt{if} / \texttt{while} / \texttt{id} & \texttt{18} / \texttt{19} / \texttt{20} \\
+\texttt{STATEMENT\_LIST} & \texttt{int}, \texttt{float}, \texttt{if}, \texttt{while}, \texttt{id} & \texttt{15: STATEMENT\_LIST -> STATEMENT STATEMENT\_LIST} \\
+\texttt{STATEMENT\_LIST} & \texttt{\$}, \texttt{\}} & \texttt{16: STATEMENT\_LIST -> \textbackslash L} \\
+\texttt{FACTOR} & \texttt{id} / \texttt{num} / \texttt{(} / \texttt{addop} & \texttt{43} / \texttt{44} / \texttt{45} / \texttt{46} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Test Case Solution and Derivation Trace}
+
+\subsection{Valid Input Program Trace}
+For a valid Java-subset input conforming to \texttt{java\_subset.grammar}:
+\begin{lstlisting}[basicstyle=\ttfamily\small]
+int x;
+x = 5;
+if (x > 2) { x = 0; } else { x = 1; }
+\end{lstlisting}
+the Phase~1 scanner emits the token types:
+\texttt{int}, \texttt{id}, \texttt{;}, \texttt{id}, \texttt{assign}, \texttt{num},
+\texttt{;}, \texttt{if}, \texttt{(}, \texttt{id}, \texttt{relop}, \texttt{num},
+\texttt{)}, \texttt{\{}, \texttt{id}, \texttt{assign}, \texttt{num},
+\texttt{;}, \texttt{\}}, \texttt{else}, \texttt{\{}, \texttt{id},
+\texttt{assign}, \texttt{num}, \texttt{;}, \texttt{\}}, followed by \texttt{\$}.
+
+The predictive parser accepts the program with zero errors and emits the
+leftmost derivation sentential forms (initial steps shown):
+\begin{lstlisting}[basicstyle=\ttfamily\small]
+PROGRAM
+STATEMENT_LIST
+STATEMENT STATEMENT_LIST
+DECLARATION STATEMENT_LIST
+PRIMITIVE_TYPE id ; STATEMENT_LIST
+int id ; STATEMENT_LIST
+int id ; STATEMENT STATEMENT_LIST
+int id ; ASSIGNMENT STATEMENT_LIST
+int id ; id assign EXPRESSION ; STATEMENT_LIST
+...
+int id ; id assign num ; if ( id relop num ) { id assign num ; } else { id assign num ; }
+\end{lstlisting}
+
+\subsection{Phase 1 Program and Panic-Mode Recovery}
+The Phase~1 test program (\texttt{src/lexer/test\_files/phase1\_program.java}):
+\begin{lstlisting}[basicstyle=\ttfamily\small]
+int sum , count , pass , mnt; while (pass !=10)
+{
+pass = pass + 1 ;
+}
+\end{lstlisting}
+exercises panic-mode recovery in \texttt{java\_subset.grammar} because
+\texttt{DECLARATION} permits only a single identifier
+(\texttt{PRIMITIVE\_TYPE 'id' ';'}):
+\begin{enumerate}
+    \item The parser expands \texttt{PROGRAM -> STATEMENT\_LIST -> STATEMENT
+          STATEMENT\_LIST -> DECLARATION STATEMENT\_LIST} and matches
+          \texttt{int} and \texttt{id} (\texttt{sum}).
+    \item Expecting \texttt{';'} on top of the stack while seeing \texttt{','},
+          the parser reports \texttt{Parse Error: Expected terminal ';'; found
+          ',' (,)} and pops \texttt{';'}.
+    \item Next, \texttt{STATEMENT\_LIST} sees \texttt{','}, which is neither in
+          $\textsc{First}(\texttt{STATEMENT\_LIST})$ nor in
+          $\textsc{Follow}(\texttt{STATEMENT\_LIST}) = \{\texttt{\$},
+          \texttt{\}}\}$. Panic-mode recovery skips tokens (\texttt{','},
+          \texttt{count}, \texttt{','}, \texttt{pass}, \texttt{','},
+          \texttt{mnt}, \texttt{';'}) until it reaches \texttt{'while'}.
+    \item \texttt{'while'} is in $\textsc{First}(\texttt{STATEMENT\_LIST})$,
+          so parsing resumes cleanly and parses the entire
+          \texttt{while (pass != 10) \{ pass = pass + 1 ; \}} statement.
+\end{enumerate}
+
+\section{Assumptions Made and Their Justification}
+\begin{enumerate}
+    \item \textbf{Terminal names in the grammar match \texttt{ScannedToken::type},
+          not raw lexemes.}
+          \emph{Justification:} Phase~1 groups operators into token classes
+          (\texttt{relop}, \texttt{addop}, \texttt{mulop}, \texttt{orop},
+          \texttt{andop}, \texttt{assign}) and identifiers/numbers into
+          \texttt{id}/\texttt{num}; matching on token type keeps the grammar
+          compact and decoupled from spelling.
+    \item \textbf{\texttt{IF\_STATEMENT} requires an \texttt{else} branch and
+          \texttt{DECLARATION} declares one identifier per statement.}
+          \emph{Justification:} this follows the assignment's Java CFG
+          specification; keeping \texttt{else} mandatory also avoids the
+          classic dangling-else LL(1) ambiguity.
+    \item \textbf{Empty RHS represents $\varepsilon$ (\texttt{\textbackslash L}).}
+          \emph{Justification:} storing \texttt{\textbackslash L} as an empty
+          \texttt{Production::right} vector prevents \texttt{kEpsilon} from
+          being confused with a real terminal during table lookup and stack
+          expansion.
+    \item \textbf{Error table entries are omitted from \texttt{ParseTable} and
+          conflicts are represented by vectors of length $> 1$.}
+          \emph{Justification:} omitting error cells keeps the table sparse, and
+          storing all conflicting production IDs lets the driver report the exact
+          ambiguity rather than silently overwriting earlier rules.
+    \item \textbf{Panic-mode recovery uses $\textsc{Follow}(A) \cup \{\texttt{\$}\}$
+          as the synchronizing set for nonterminal $A$ and pops mismatched
+          terminals.}
+          \emph{Justification:} popping a mismatched terminal or synchronizing on
+          $\textsc{Follow}(A)$ guarantees stack/input progress on every error step
+          so the parser never enters an infinite loop and can report multiple
+          syntax errors in one pass.
+    \item \textbf{Leftmost derivation tracks sentential forms using grammar
+          symbol names rather than source lexemes.}
+          \emph{Justification:} this matches the assignment's output example and
+          keeps derivation rendering independent of scanner attributes.
+\end{enumerate}
+
+\section{Testing and Verification}
+The Phase~2 modules are covered by the unit and integration test targets defined
+in \texttt{CMakeLists.txt}:
+\begin{itemize}
+    \item \texttt{test\_parse\_table}: verifies \texttt{ParseTableBuilder} on a
+          classic LL(1) expression grammar, multi-symbol nullable sequences, a
+          Java-subset slice, and both \textsc{First}/\textsc{First} and
+          \textsc{First}/\textsc{Follow} LL(1) conflict detection.
+    \item \texttt{test\_parser}: smoke and integration target linking
+          \texttt{grammar\_reader}, \texttt{first\_follow}, \texttt{parse\_table},
+          \texttt{parser}, and the Phase~1 lexer.
+    \item \texttt{parser}: full CLI executable running Phase~1 lexical analysis
+          together with Phase~2 LL(1) table generation and predictive parsing.
+\end{itemize}
+
+\section{Conclusion}
+Phase~2 delivers a complete, modular LL(1) parser generator in C++17 integrated
+with the Phase~1 lexical analyzer. The grammar reader parses the CFG
+specification into a clean symbol and production representation,
+\texttt{FirstFollowCalculator} computes \textsc{First} and \textsc{Follow} sets
+to convergence, \texttt{ParseTableBuilder} builds a conflict-detecting
+predictive table, and \texttt{Parser} produces leftmost derivations with
+panic-mode error recovery over the token stream from \texttt{Scanner}.
+
+\end{document}
